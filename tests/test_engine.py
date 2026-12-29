@@ -9,7 +9,10 @@ import tempfile
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import pikepdf
@@ -182,6 +185,14 @@ def t_ppt(tmp):
 def t_html(tmp):
     (tmp / "h.html").write_text("<meta charset=utf-8><h1>Página propia</h1>", encoding="utf-8")
     assert "Página propia" in text(run(tmp, "html_to_pdf", [tmp / "h.html"])[0][0])
+    # The dots of a web address are not a file extension.
+    handler = partial(SimpleHTTPRequestHandler, directory=str(tmp))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_port
+        made = run(tmp, "html_to_pdf", [], url=f"http://127.0.0.1:{port}/h.html")[0][0]
+        server.shutdown()
+    assert made.name == f"127.0.0.1_{port}.pdf" and "Página propia" in text(made)
 
 
 def t_from_pdf(tmp):

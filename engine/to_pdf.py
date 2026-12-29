@@ -230,7 +230,7 @@ def html_to_pdf(files, o, out):
         if not re.match(r"https?://[^\s]+$", url):
             raise UserError("La dirección debe empezar por http:// o https://")
         host = re.sub(r"[^\w.-]", "_", url.split("/")[2])
-        result.append(browser_pdf(url, target(out, host + ".pdf", ext="")))
+        result.append(browser_pdf(url, target(out, host + ".pdf")))
     for path, name in files:
         result.append(browser_pdf(path.as_uri(), target(out, name)))
     if not result:
