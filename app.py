@@ -6,6 +6,7 @@ import logging.handlers
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,16 +26,19 @@ from fastapi.staticfiles import StaticFiles
 
 import engine
 import watch
+import windows
 import workers
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8765
 ROOT = Path(__file__).parent
 FLOWS = engine.DATA / "workflows.json"
+SIGNATURES = engine.DATA / "signatures.bin"
 WORK = Path(tempfile.gettempdir()) / f"pliego-{PORT}"
 KEEP_SECONDS = 3 * 3600
 log = logging.getLogger("pliego")
-files, jobs = {}, {}
+files, jobs, inboxes = {}, {}, {}
 render_lock = threading.Lock()  # MuPDF is not thread-safe.
+inbox_lock = threading.Lock()
 pool = watcher = server = None
 
 
@@ -48,6 +52,9 @@ def clean(older_than=0):
     for key, f in list(files.items()):
         if f["time"] <= limit and not in_use & {p.name for p in f["path"].parents}:
             files.pop(key, None)
+    for key, box in list(inboxes.items()):
+        if box["time"] <= limit and box["opened"]:
+            inboxes.pop(key, None)
     for folder in WORK.glob("*"):
         if folder.name not in in_use and folder.stat().st_mtime <= limit:
             shutil.rmtree(folder, ignore_errors=True)
@@ -114,12 +121,16 @@ def tools():
 @app.post("/api/files")
 def upload(file: UploadFile):
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(file.filename or "archivo").name)[-150:]
-    folder = WORK / uuid.uuid4().hex
-    folder.mkdir()
-    path = folder / ("source" + Path(name).suffix.lower())
+    path = new_file(name)
     with open(path, "wb") as f:
         shutil.copyfileobj(file.file, f)
     return register(path, name)
+
+
+def new_file(name):
+    folder = WORK / uuid.uuid4().hex
+    folder.mkdir()
+    return folder / ("source" + Path(name).suffix.lower())
 
 
 @app.get("/api/files/{key}/info")
@@ -240,7 +251,7 @@ def launch(steps, sources, done=None):
             job.update(state="error", detail=detail)
         if done:
             done(paths, detail)
-    heavy = any("ai" in (o.get("mode"), o.get("engine")) for _, o in steps)
+    heavy = any(t == "ask" or "ai" in (o.get("mode"), o.get("engine")) for t, o in steps)
     job["ticket"] = pool.submit((steps, [(str(p), n) for p, n in sources], str(folder)), finish, exclusive=heavy)
     return key
 
@@ -325,6 +336,123 @@ def delete_flow(name: str):
     return data
 
 
+# ---------- files sent from the Explorer menu ----------
+
+@app.post("/api/inbox")
+async def receive(request: Request):
+    """Explorer sends each selected file separately; the ones that arrive together share a window."""
+    body = await request.json()
+    path, tool = Path(str(body.get("path", ""))), str(body.get("tool", ""))
+    known = next((t for t in engine.TOOLS if t["id"] == tool), None)
+    accept = known["accept"] if known else {e for t in engine.TOOLS for e in t["accept"]} if tool == "inicio" else ()
+    if not path.is_absolute() or not path.is_file():
+        raise HTTPException(400, f"No se encuentra «{path.name}».")
+    if path.suffix.lower() not in accept:
+        raise HTTPException(400, f"«{path.name}» no es de un tipo que admita esta herramienta.")
+    copy = new_file(path.name)
+    try:
+        await asyncio.to_thread(shutil.copyfile, path, copy)
+    except OSError:
+        raise HTTPException(400, f"No se pudo leer «{path.name}». Puede estar abierto en otro programa.") from None
+    entry = register(copy, path.name)
+    with inbox_lock:
+        key = next((k for k, b in inboxes.items() if b["tool"] == tool and not b["opened"]), None)
+        if key is None:
+            key = uuid.uuid4().hex
+            inboxes[key] = {"tool": tool, "files": [], "opened": False}
+        box = inboxes[key]
+        box["files"].append(entry)
+        box["time"] = time.time()
+        if "timer" in box:
+            box["timer"].cancel()
+        box["timer"] = threading.Timer(1.2, open_inbox, [key])
+        box["timer"].daemon = True
+        box["timer"].start()
+    return {"inbox": key}
+
+
+def open_inbox(key):
+    with inbox_lock:
+        box = inboxes.get(key)
+        # A file may have arrived while this timer was already firing; its own timer opens the window.
+        if not box or box["opened"] or time.time() - box["time"] < 1:
+            return
+        box["opened"] = True
+    show(f"#{'' if box['tool'] == 'inicio' else box['tool']}/{key}")
+
+
+@app.get("/api/inbox/{key}")
+def inbox(key: str):
+    if key not in inboxes:
+        raise HTTPException(404, "Esos archivos temporales ya se borraron. Vuelve a añadirlos.")
+    natural = lambda f: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", f["name"].casefold())]
+    return sorted((f for f in inboxes[key]["files"] if f["id"] in files), key=natural)
+
+
+# ---------- settings ----------
+
+@app.get("/api/system")
+def system():
+    return windows.state(PORT)
+
+
+@app.post("/api/system")
+async def change_system(request: Request):
+    body = await request.json()
+    try:
+        if isinstance(body.get("autostart"), bool):
+            windows.set_autostart(body["autostart"], PORT)
+        if isinstance(body.get("menu"), bool):
+            windows.set_menu(body["menu"], PORT)
+    except OSError:
+        log.exception("The registry could not be changed")
+        raise HTTPException(500, "Windows no permitió el cambio.") from None
+    return windows.state(PORT)
+
+
+def read_signatures():
+    try:
+        return json.loads(windows.unprotect(SIGNATURES.read_bytes())) if SIGNATURES.exists() else []
+    except (OSError, ValueError):
+        log.warning("The saved signatures could not be read.")  # Copied from another user or computer.
+        return []
+
+
+def write_signatures(items):
+    SIGNATURES.parent.mkdir(exist_ok=True)
+    draft = SIGNATURES.with_suffix(".tmp")
+    draft.write_bytes(windows.protect(json.dumps(items).encode()))
+    draft.replace(SIGNATURES)
+    return items
+
+
+@app.get("/api/signatures")
+def signatures():
+    return read_signatures()
+
+
+@app.post("/api/signatures")
+async def save_signature(request: Request):
+    body = await request.json()
+    data, ratio = body.get("data"), body.get("ratio")
+    if not isinstance(data, str) or len(data) > 4_000_000 or not re.fullmatch(r"data:image/png;base64,[A-Za-z0-9+/=]+", data) \
+            or not isinstance(ratio, (int, float)) or not 0 < ratio < 50:
+        raise HTTPException(400, "La firma no es válida.")
+    items = [s for s in read_signatures() if s["data"] != data]
+    if len(items) >= 5:
+        raise HTTPException(400, "Ya hay cinco firmas guardadas. Borra alguna antes.")
+    return write_signatures([{"id": uuid.uuid4().hex, "data": data, "ratio": ratio}, *items])
+
+
+@app.delete("/api/signatures/{key}")
+def delete_signature(key: str):
+    items = [s for s in read_signatures() if s["id"] != key]
+    if items:
+        return write_signatures(items)
+    SIGNATURES.unlink(missing_ok=True)
+    return []
+
+
 # ---------- watched folders ----------
 
 def flow_steps(name):
@@ -340,9 +468,7 @@ def launch_watched(name, path, done):
     if path.suffix.lower() not in first["accept"]:
         return False
     # Work on a copy, so the original can be moved or edited meanwhile.
-    folder = WORK / uuid.uuid4().hex
-    folder.mkdir()
-    copy = folder / ("source" + path.suffix.lower())
+    copy = new_file(path.name)
     shutil.copyfile(path, copy)
     launch(steps, [(copy, path.name)], done)
     return True
@@ -364,7 +490,7 @@ async def add_watch(request: Request):
     if folder == Path(folder.anchor) or folder.is_relative_to(WORK.resolve()) or folder.name == watch.RESULTS:
         raise HTTPException(400, "Elige otra carpeta: esa no se puede vigilar.")
     for tool, opts in flow_steps(name):
-        if tool == "merge" or tool == "compare":
+        if tool in ("merge", "compare", "fill_batch"):
             raise HTTPException(400, "Ese flujo necesita varios archivos a la vez y aquí se procesan de uno en uno.")
         if tool == "protect" or opts.get("kind") == "image":
             raise HTTPException(400, "Ese flujo pide una contraseña o una imagen, que Pliego nunca guarda.")
@@ -402,6 +528,7 @@ def leave():
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True))
 
+
 def running():
     """True when another Pliego already uses the port."""
     import httpx
@@ -411,33 +538,52 @@ def running():
         return False
 
 
-def show():
+def show(place=""):
     """Open Pliego in its own window, or in the default browser with --browser."""
-    url = f"http://127.0.0.1:{PORT}"
+    url = f"http://127.0.0.1:{PORT}/{place}"
+    if os.environ.get("PLIEGO_HIDDEN"):  # Automatic tests.
+        return
     exe = engine.chromium() if "--browser" not in sys.argv else None
     subprocess.Popen([exe, f"--app={url}"]) if exe else webbrowser.open(url)
 
 
+def reserve():
+    """Take the port before anything else: a second copy must not clean the files of the first one."""
+    s = socket.socket()
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind(("127.0.0.1", PORT))
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
 def main():
     global server
-    (engine.DATA).mkdir(exist_ok=True)
+    if sys.stdout is None or sys.stderr is None:  # pythonw has no console.
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+    visible, place = "--no-browser" not in sys.argv, reserve()
+    if place is None:
+        # Another Pliego may still be starting.
+        for _ in range(20):
+            if running():
+                if visible:
+                    show()
+                return
+            time.sleep(.5)
+        sys.exit(f"El puerto {PORT} lo está usando otro programa. Prueba con otro: app.py 9000")
+    engine.DATA.mkdir(exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(engine.DATA / "pliego.log", maxBytes=1_000_000, backupCount=1,
                                                    encoding="utf-8", delay=True)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logging.getLogger().addHandler(handler)
-    if sys.stdout is None or sys.stderr is None:  # pythonw has no console.
-        sys.stdout = sys.stderr = open(os.devnull, "w")
-    visible = "--no-browser" not in sys.argv
-    if running():
-        if visible:
-            show()
-        return
     if visible:
         threading.Timer(1.5, show).start()
     print(f"Pliego está listo en http://127.0.0.1:{PORT}  (Ctrl+C para cerrar)")
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning", log_config=None,
-                                           timeout_graceful_shutdown=3))
-    server.run()
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", log_config=None, timeout_graceful_shutdown=3))
+    server.run(sockets=[place])
 
 
 if __name__ == "__main__":

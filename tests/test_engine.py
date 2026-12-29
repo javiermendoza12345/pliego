@@ -460,6 +460,192 @@ def t_online(tmp):
     assert "domain" in text(run(tmp, "html_to_pdf", [], url="https://example.com")[0][0])
 
 
+def refused(tmp, op, files, expect, **opts):
+    try:
+        run(tmp, op, files, **opts)
+    except engine.UserError as e:
+        assert expect in str(e), e
+    else:
+        raise AssertionError(f"{op} should have refused: {expect}")
+
+
+def t_verify(tmp):
+    from engine import signing
+    a = text_pdf(tmp / "a.pdf")
+    check = lambda p: run(tmp, "verify_signatures", [p])[1]
+    assert "No tiene firmas digitales" in check(a)
+    one = run(tmp, "sign", [a], cert="self", signer="Ana Núñez", reason="Prueba")[0][0]
+    note = check(one)
+    assert "Firma 1: Ana Núñez" in note and "ÍNTEGRA: el documento no ha cambiado" in note, note
+    assert "sin acreditar" in note and "Motivo: Prueba" in note and "reloj del firmante" in note, note
+    # A second certificate keeps the first signature; drawing on the page breaks it and says so.
+    two = run(tmp, "sign", [one], cert="self", signer="Luis")[0][0]
+    note = check(two)
+    assert note.count("ÍNTEGRA") == 2 and "solo se añadieron firmas" in note, note
+    drawn, warn = run(tmp, "sign", [one], cert="self", signer="Luis", items=[item("text", text="x")])
+    assert "dejan de ser válidas" in warn, warn
+    assert "ÍNTEGRA: después" not in check(drawn[0])
+    # Changed after signing, with an update and by replacing bytes.
+    with pymupdf.open(one) as d:
+        d[0].insert_text((60, 500), "Cláusula nueva")
+        d.save(tmp / "later.pdf", incremental=False, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+    (tmp / "added.pdf").write_bytes(one.read_bytes())
+    with pymupdf.open(tmp / "added.pdf") as d:
+        d[0].insert_text((60, 500), "Cláusula nueva")
+        d.saveIncr()
+    assert "MODIFICADO" in check(tmp / "added.pdf"), check(tmp / "added.pdf")
+    assert "ÍNTEGRA" not in check(tmp / "later.pdf")
+    data = bytearray(one.read_bytes())
+    data[data.index(b"/MediaBox")+ 11] ^= 1
+    (tmp / "bytes.pdf").write_bytes(data)
+    assert "NO VÁLIDA" in check(tmp / "bytes.pdf"), check(tmp / "bytes.pdf")
+    # A certificate issued by an authority that the system trusts.
+    root, blob = authority()
+    (tmp / "c.p12").write_bytes(blob)
+    good = run(tmp, "sign", [a], cert="p12", p12=str(tmp / "c.p12"), password="abc")[0][0]
+    assert "sin confirmar" in check(good), check(good)
+    real, signing.windows_certificates = signing.windows_certificates, lambda: ([root], [])
+    try:
+        assert "reconocida, emitida por Autoridad" in check(good), check(good)
+    finally:
+        signing.windows_certificates = real
+
+
+def authority():
+    """(root certificate, .p12 of a person) made for this test."""
+    from datetime import datetime, timedelta, timezone
+
+    from asn1crypto import x509 as asn1
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import pkcs12
+    now, keys = datetime.now(timezone.utc), [rsa.generate_private_key(65537, 2048) for _ in range(2)]
+    names = [x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, n)]) for n in ("Autoridad", "Persona")]
+    certs = [x509.CertificateBuilder().subject_name(names[i]).issuer_name(names[0]).public_key(keys[i].public_key())
+             .serial_number(i + 1).not_valid_before(now - timedelta(1)).not_valid_after(now + timedelta(30))
+             .add_extension(x509.BasicConstraints(i == 0, None), True)
+             .add_extension(x509.SubjectKeyIdentifier.from_public_key(keys[i].public_key()), False)
+             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(keys[0].public_key()), False)
+             .add_extension(x509.KeyUsage(i == 1, False, False, False, False, i == 0, i == 0, False, False), True)
+             .sign(keys[0], hashes.SHA256()) for i in (0, 1)]
+    blob = pkcs12.serialize_key_and_certificates(b"p", keys[1], certs[1], None, serialization.BestAvailableEncryption(b"abc"))
+    return asn1.Certificate.load(certs[0].public_bytes(serialization.Encoding.DER)), blob
+
+
+def t_fill_batch(tmp):
+    import datetime
+
+    import openpyxl
+    a = text_pdf(tmp / "a.pdf", 1)
+    form = run(tmp, "forms", [a], items=[item("field_text", name="Nombre"), item("field_text", y=440, name="Fecha de ingreso"),
+                                         item("field_check", y=480, w=20, h=20, name="activo"),
+                                         item("field_list", y=520, name="Área", choices="Ventas,Taller")])[0][0]
+    values = lambda p: {w.field_name: w.field_value for w in pymupdf.open(p)[0].widgets()}
+    blank, note = run(tmp, "fill_batch", [form])
+    sheet = openpyxl.load_workbook(blank[0]).active
+    assert [c.value for c in sheet[1]] == ["Nombre", "Fecha de ingreso", "activo", "Área"], note
+    book = openpyxl.Workbook()
+    for row in (["NOMBRE", "fecha  de ingreso", "Activo", "area", "Sobra"], ["Ana Núñez S.A.", datetime.datetime(2026, 3, 5), "Sí", "taller", 1],
+                [None] * 5, ["Luis", "ayer", "no", "Ventas", 2]):
+        book.active.append(row)
+    book.save(tmp / "t.xlsx")
+    out, note = run(tmp, "fill_batch", [form, tmp / "t.xlsx"], name="Alta {nombre}: {n}")
+    assert [p.name for p in out] == ["Alta Ana Núñez S.A.- 1.pdf", "Alta Luis- 2.pdf"], out
+    got = values(out[0])
+    assert got["Nombre"] == "Ana Núñez S.A." and got["Fecha de ingreso"] == "05/03/2026" and got["Área"] == "Taller", got
+    assert got["activo"] not in (False, "Off", "") and values(out[1])["activo"] in (False, "Off", ""), got
+    assert "2 fila(s)" in note and "Sobra" in note, note
+    single = run(tmp, "fill_batch", [form, tmp / "t.xlsx"], single=True)[0]
+    assert count(single[0]) == 2 and "Ana Núñez" in text(single[0]) and "Luis" in text(single[0])
+    (tmp / "t.csv").write_bytes("Nombre;Otra\nPeña;1\n".encode("cp1252"))
+    out, note = run(tmp, "fill_batch", [form, tmp / "t.csv"], flatten=True)
+    assert "Peña" in text(out[0]) and not values(out[0]) and "Campos sin columna" in note, note
+    (tmp / "bad.csv").write_text("X,Y\n1,2\n", encoding="utf-8")
+    refused(tmp, "fill_batch", [form, tmp / "bad.csv"], "Ninguna columna coincide")
+    refused(tmp, "fill_batch", [form, tmp / "t.xlsx"], "no tiene la columna «zona»", name="{zona}")
+    refused(tmp, "fill_batch", [a, tmp / "t.xlsx"], "no tiene campos")
+    refused(tmp, "fill_batch", [tmp / "t.xlsx"], "un solo formulario")
+
+
+def t_rename(tmp):
+    from engine.bulk import find_date, safe_name
+    for given, wanted in (("Expedida el 28 de diciembre de 2026.", "2026-12-28"), ("Fecha: 05/03/2026", "2026-03-05"),
+                          ("45/13/2026 y 2026-1-9", "2026-01-09"), ("December 3, 2025", "2025-12-03"), ("Tel 55 1234", ""),
+                          ("1 marzo del 2024", "2024-03-01")):
+        assert find_date(given) == wanted, (given, find_date(given))
+    assert safe_name("CON") == "_CON" and safe_name('a/b:c*?"<>|.') == "a-b-c"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((60, 60), "Factura de servicios", fontsize=22)
+    for i, line in enumerate(("Factura No. A-1234", "Fecha: 28/12/2026", "RFC XAXX010101000", "Cliente: Taller Peña S.A. de C.V.",
+                              "Subtotal: 1,000.00", "Total: $1,160.00 MXN")):
+        page.insert_text((60, 100 + i * 25), line)
+    doc.save(tmp / "escaneo 7.pdf")
+    a = tmp / "escaneo 7.pdf"
+    name = lambda **o: run(tmp, "rename", [a], **o)[0][0].name
+    assert name(template="{fecha}_{folio}_{rfc}") == "2026-12-28_A-1234_XAXX010101000.pdf", name(template="{fecha}_{folio}_{rfc}")
+    assert name(template="{dato} {total}", label="cliente:") == "Taller Peña S.A. de C.V 1,160.00.pdf", name(template="{dato} {total}", label="cliente:")
+    assert name() == "2026-12-28 Factura de servicios.pdf", name()
+    out, note = run(tmp, "rename", [a, a], template="{folio}")
+    assert [p.name for p in out] == ["A-1234.pdf", "A-1234 (2).pdf"] and out[0].read_bytes() == a.read_bytes(), out
+    b = text_pdf(tmp / "sin datos.pdf")
+    out, note = run(tmp, "rename", [b, a], template="{folio} - {fecha}")
+    assert out[0].name == "sin datos.pdf" and "no se encontró" in note, note
+    gap = run(tmp, "rename", [a], template="{dato} - {fecha}", label="Proveedor:")
+    assert gap[0][0].name == "2026-12-28.pdf" and "falta: dato" in gap[1], gap
+    refused(tmp, "rename", [a], "«folios»", template="{folios}")
+    refused(tmp, "rename", [a], "al menos un dato", template="hola")
+    refused(tmp, "rename", [a], "Para usar {dato}", template="{dato}")
+
+
+def t_passages(tmp):
+    """The right passage reaches the model, without loading the model."""
+    from engine import language
+    doc = pymupdf.open()
+    for i in range(30):
+        page = doc.new_page()
+        extra = "La garantía cubre 18 meses desde la entrega del equipo." if i == 21 else ""
+        page.insert_textbox((50, 50, 550, 700), f"Capítulo {i}. {extra} " + "El proveedor revisa la planta cada semana y anota el consumo. " * 12)
+    doc.save(tmp / "long.pdf")
+    with pymupdf.open(tmp / "long.pdf") as d:
+        parts = language.passages(d)
+    found = language.relevant(parts, "¿Cuántos meses dura la garantia?")
+    assert 0 < len(found) <= language.PASSAGES and any(p == 22 and "18 meses" in t for p, t in found), [p for p, _ in found]
+    assert language.relevant(parts, "zanahoria") == []
+    assert "Ninguna palabra" in run(tmp, "ask", [tmp / "long.pdf"], question="¿zanahoria?")[1]
+    refused(tmp, "ask", [tmp / "long.pdf"], "Escribe tu pregunta")
+
+
+def t_ask(tmp):
+    doc = pymupdf.open()
+    doc.new_page().insert_text((60, 80), "Contrato de arrendamiento\nEl arrendador es Tomás Ruiz y la arrendataria es Elena Soto.\n"
+                               "La renta mensual es de 12,500 pesos y se paga el día 5 de cada mes.\n"
+                               "El contrato termina el 30 de junio de 2028. El depósito equivale a dos meses de renta.")
+    doc.new_page().insert_text((60, 80), "Se permiten mascotas pequeñas. Está prohibido subarrendar el local sin permiso escrito.")
+    doc.save(tmp / "c.pdf")
+    for question, wanted in (("¿Cuánto se paga de renta al mes?", "12,500"), ("¿Cuándo termina el contrato?", "2028"),
+                             ("¿Quién es la arrendataria?", "Elena"), ("¿Qué color tienen las paredes del contrato?", "No encuentro")):
+        start = time.time()
+        note = run(tmp, "ask", [tmp / "c.pdf"], question=question)[1]
+        print(f"{time.time() - start:.0f} s | {note}\n")
+        assert wanted in note.replace("12.500", "12,500"), (question, note)
+
+
+def stamped(tmp, service):
+    out = run(tmp, "sign", [text_pdf(tmp / "a.pdf")], cert="self", signer="Ana", stamp=service)[0][0]
+    note = run(tmp, "verify_signatures", [out])[1]
+    assert "con sello de tiempo" in note and "ÍNTEGRA" in note, note
+
+
+def t_stamp_digicert(tmp):
+    stamped(tmp, "digicert")
+
+
+def t_stamp_freetsa(tmp):
+    stamped(tmp, "freetsa")
+
+
 def one(name):
     start = time.time()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -471,14 +657,15 @@ def one(name):
 
 
 if __name__ == "__main__":
-    extra = {"t_online", "t_verapdf", "t_ai"}  # These need downloads the first time.
+    extra = {"t_online", "t_verapdf", "t_ai", "t_ask", "t_stamp_digicert", "t_stamp_freetsa"}  # These need downloads the first time.
     chosen = [a for a in sys.argv[1:] if a.startswith("t_")]
     names = chosen or [n for n in list(globals()) if n.startswith("t_") and (n not in extra or "--online" in sys.argv)]
-    failed = 0
-    with ProcessPoolExecutor(4) as pool:
-        for job in as_completed([pool.submit(one, n) for n in names]):
-            name, seconds, error = job.result()
-            failed += bool(error)
-            print(f"{'FALLA' if error else 'ok':6}{name:20}{seconds:5.1f} s", error[-1500:], flush=True)
+    failed, heavy = 0, {"t_ai", "t_ask"}  # Two language models at once do not fit in memory; the app never does it either.
+    for size, group in ((4, [n for n in names if n not in heavy]), (1, [n for n in names if n in heavy])):
+        with ProcessPoolExecutor(size) as pool:
+            for job in as_completed([pool.submit(one, n) for n in group]):
+                name, seconds, error = job.result()
+                failed += bool(error)
+                print(f"{'FALLA' if error else 'ok':6}{name:20}{seconds:5.1f} s", error[-1500:], flush=True)
     print(f"{len(names) - failed} de {len(names)} correctas")
     sys.exit(bool(failed))

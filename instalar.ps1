@@ -1,5 +1,5 @@
-﻿# Prepares Pliego and creates its shortcuts. -SoloIconos skips the installation.
-param([switch]$SoloIconos)
+﻿# Prepares Pliego and creates its shortcuts. -SoloIconos skips the installation; -SinIconos skips the shortcuts.
+param([switch]$SoloIconos, [switch]$SinIconos)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $python = Join-Path $root '.venv\Scripts\python.exe'
@@ -7,8 +7,13 @@ $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not $SoloIconos) {
     if (-not (Test-Path $python)) {
         Write-Host 'Creando el entorno de Python...'
-        if (Get-Command py -ErrorAction SilentlyContinue) { & py -3.13 -m venv (Join-Path $root '.venv') }
-        elseif (Get-Command python -ErrorAction SilentlyContinue) { & python -m venv (Join-Path $root '.venv') }
+        # The launcher may exist without version 3.13, so the plain command is tried next.
+        foreach ($try in @('py', '-3.13'), @('python')) {
+            if ((Test-Path $python) -or -not (Get-Command $try[0] -ErrorAction SilentlyContinue)) { continue }
+            $rest = @($try | Select-Object -Skip 1)
+            & $try[0] @rest -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))'
+            if ($LASTEXITCODE -eq 0) { & $try[0] @rest -m venv (Join-Path $root '.venv') }
+        }
         if (-not (Test-Path $python)) {
             throw 'Hace falta Python 3.13. Instálalo con: winget install Python.Python.3.13'
         }
@@ -18,6 +23,7 @@ if (-not $SoloIconos) {
     if ($LASTEXITCODE) { throw 'No se pudieron instalar los componentes. Revisa tu conexión.' }
 }
 
+if ($SinIconos) { Write-Host 'Listo.'; return }
 $shell = New-Object -ComObject WScript.Shell
 foreach ($place in 'Desktop', 'Programs') {
     $link = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($place)) 'Pliego.lnk'))

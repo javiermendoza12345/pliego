@@ -1,6 +1,9 @@
 const $ = (s, r = document) => r.querySelector(s);
 const main = $('#main');
 let tools = [], tray = [], pending = null;
+// guard() tells whether the current page has unsaved work; here is the address it belongs to.
+let guard = null, here = location.hash;
+const leave = (text = 'Tienes cambios sin guardar. ¿Quieres salir y perderlos?') => !guard?.() || confirm(text);
 
 // ---------- small helpers ----------
 function h(tag, props = {}, ...kids) {
@@ -64,7 +67,7 @@ function dropZone(accept, after, slim, text = 'Suelta aquí tus archivos') {
 function optionFields(tool, values = {}) {
   const inputs = {}, rows = {}, box = h('div', {class: 'field', style: 'gap:16px'});
   const refresh = () => tool.fields.forEach(f => {
-    if (f.when) rows[f.key].hidden = inputs[f.when[0]].value !== f.when[1];
+    if (f.when) rows[f.key].hidden = ![].concat(f.when[1]).includes(inputs[f.when[0]].value);
   });
   for (const f of tool.fields) {
     const id = `opt-${tool.id}-${f.key}-${Math.random().toString(36).slice(2, 7)}`, value = values[f.key] ?? f.default;
@@ -112,36 +115,86 @@ async function execute(steps, files, slot, goButton) {
     if (state.state === 'cancelled') { slot.replaceChildren(h('div', {class: 'result'}, h('p', {class: 'plain'}, 'Trabajo cancelado. Tus archivos siguen aquí.'))); return; }
     if (state.state === 'error') throw Error(state.detail);
     showResult(state, files, slot, steps.at(-1).tool);
+    return true;
   } catch (e) {
     slot.replaceChildren(h('div', {class: 'result', role: 'alert'}, h('p', {class: 'error'}, e.message)));
-  } finally { clearInterval(timer); goButton.disabled = false; goButton.textContent = label; }
-  slot.scrollIntoView({block: 'nearest'});
+  } finally { clearInterval(timer); goButton.disabled = false; goButton.textContent = label; slot.scrollIntoView({block: 'nearest'}); }
 }
 const NEXT = ['compress', 'sign', 'protect', 'page_numbers', 'ocr', 'merge', 'clean_hidden'];
 function showResult({files, note}, before, slot, last) {
   const a = before.reduce((s, f) => s + f.size, 0), b = files.reduce((s, f) => s + f.size, 0);
-  const follow = id => { tray = files; pending = true; location.hash = id; };
+  const follow = id => { if (!leave()) return; guard = null; tray = files; pending = true; location.hash = id; };
   const usable = tools.filter(t => t.id !== last && t.accept.length && accepts(t, files) && files.length >= t.min);
   const quick = NEXT.map(id => usable.find(t => t.id === id)).filter(Boolean).slice(0, 4), rest = usable.filter(t => !quick.includes(t));
   slot.replaceChildren(h('div', {class: 'result'},
     h('h2', {}, files.length > 1 ? `Listo: ${files.length} archivos` : 'Listo'),
-    h('p', {}, before.length ? `Antes ${size(a)}, ahora ${size(b)}.` : size(b)),
-    h('ul', {class: 'files'}, files.slice(0, 50).map(f => h('li', {}, h('b', {title: f.name}, f.name), h('small', {}, size(f.size)),
-      h('a', {class: 'btn', href: `/api/files/${f.id}/download`, download: f.name}, 'Descargar')))),
+    h('p', {}, before.length && files.every(f => ext(f.name) === '.pdf') ? `Antes ${size(a)}, ahora ${size(b)}.` : size(b)),
+    h('ul', {class: 'files'}, files.slice(0, 50).map((f, i) => h('li', {}, visible(f) && thumbnail(f), h('b', {title: f.name}, f.name), h('small', {}, size(f.size)),
+      visible(f) && button('Ver', () => viewer(files, i, before), 'btn', {'aria-label': `Ver ${f.name}`}), h('a', {class: 'btn', href: `/api/files/${f.id}/download`, download: f.name}, 'Descargar')))),
     files.length > 1 && h('p', {}, h('a', {class: 'btn go', href: '/api/zip?ids=' + files.map(f => f.id).join(',')}, 'Descargar todo en ZIP')),
-    note && h('div', {class: 'note'}, note),
+    files.length === 1 && visible(files[0]) && strip(files, before),
+    note && h('div', {class: 'note'}, note.replace(/^# /gm, '')),
     usable.length > 0 && h('div', {class: 'row next'}, h('span', {}, 'Continuar con'), quick.map(t => button(t.name, () => follow(t.id))),
       rest.length > 0 && h('select', {'aria-label': 'Continuar con otra herramienta', onchange: e => e.target.value && follow(e.target.value)},
         h('option', {value: ''}, 'Otra…'), rest.map(t => h('option', {value: t.id}, t.name))))));
 }
 
+// ---------- preview ----------
+const visible = f => ['.pdf', '.png', '.jpg', '.jpeg'].includes(ext(f.name));
+const thumbnail = f => h('img', {src: `/api/files/${f.id}/page/0?w=80`, alt: '', onerror: e => e.target.remove()});
+function strip(files, before) {
+  const box = h('div', {class: 'strip'}), [file] = files;
+  api(`/api/files/${file.id}/info`).then(({pages}) => {
+    if (pages.length < 2) return box.remove();
+    box.append(...pages.slice(0, 8).map((_, n) => h('button', {type: 'button', 'aria-label': `Ver la página ${n + 1}`, onclick: () => viewer(files, 0, before, n)}, h('img', {src: `/api/files/${file.id}/page/${n}?w=180`, alt: '', loading: 'lazy'}))),
+      pages.length > 8 ? h('span', {class: 'soft'}, `y ${pages.length - 8} más`) : '');
+  }).catch(() => box.remove());
+  return box;
+}
+function viewer(files, index, before = [], page = 0) {
+  const paired = files.length === before.length, title = h('h2'), count = h('span', {class: 'soft', 'aria-live': 'polite'}), scroll = h('div', {class: 'scroll'});
+  let zoom = 1, original = false, pages = [], turn = 0;
+  const step = (n, d) => button(d, () => { page += n; draw(); }), back = step(-1, 'Anterior'), next = step(1, 'Siguiente');
+  const swap = button('Ver original', () => { original = !original; load(); }, 'btn', {'aria-pressed': 'false'});
+  const other = d => button(d < 0 ? 'Archivo anterior' : 'Archivo siguiente', () => { index = (index + d + files.length) % files.length; page = 0; original = false; load(); });
+  const larger = k => { zoom = Math.min(3, Math.max(.5, zoom * k)); draw(); };
+  async function load() {
+    const mine = ++turn, file = original ? before[index] : files[index];
+    title.textContent = file.name; swap.hidden = !(paired && visible(before[index]) && before[index].id !== files[index].id);
+    swap.setAttribute('aria-pressed', String(original));
+    try {
+      const info = await api(`/api/files/${file.id}/info`);
+      if (mine !== turn) return;
+      if (info.locked) throw Error('Este PDF pide su contraseña para abrirse, así que aquí no se puede mostrar.');
+      pages = info.pages;
+    } catch (e) { if (mine !== turn) return; pages = []; count.textContent = ''; back.disabled = next.disabled = true; return scroll.replaceChildren(h('p', {class: 'plain'}, e.message)); }
+    draw();
+  }
+  function draw() {
+    if (!pages.length) return;
+    page = Math.min(Math.max(page, 0), pages.length - 1);
+    const file = original ? before[index] : files[index], width = Math.min(900, Math.max(260, scroll.clientWidth - 28)) * zoom;
+    const img = h('img', {class: 'sheetview', src: `/api/files/${file.id}/page/${page}?w=${Math.round(width * Math.min(2, devicePixelRatio))}`, alt: `Página ${page + 1}`, style: `width:${width}px;aspect-ratio:${pages[page][0]}/${pages[page][1]}`});
+    scroll.replaceChildren(img); scroll.scrollTop = 0;
+    count.textContent = `Página ${page + 1} de ${pages.length}`; back.disabled = !page; next.disabled = page === pages.length - 1;
+  }
+  const box = h('dialog', {class: 'wide', onkeydown: e => {
+    const n = {ArrowLeft: -1, PageUp: -1, ArrowRight: 1, PageDown: 1}[e.key];
+    if (n && pages.length) { e.preventDefault(); page += n; draw(); }
+  }}, title, h('div', {class: 'row tools'}, back, count, next, button('−', () => larger(.8), 'btn', {'aria-label': 'Alejar'}), button('+', () => larger(1.25), 'btn', {'aria-label': 'Acercar'}),
+    swap, files.length > 1 && [other(-1), other(1)], button('Cerrar', () => box.close(), 'btn end')), scroll);
+  box.onclose = () => { ++turn; box.remove(); };
+  document.body.append(box); box.showModal(); load();
+}
+
 // ---------- pages ----------
+const place = () => location.hash.slice(1).split('/')[0];
 function renderNav(filter = '') {
   const plain = s => s.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
   const found = tools.filter(t => plain(t.name + ' ' + t.text).includes(plain(filter)));
   const groups = Map.groupBy ? Map.groupBy(found, t => t.group) : found.reduce((m, t) => m.set(t.group, [...(m.get(t.group) || []), t]), new Map());
   $('#nav').replaceChildren(...[...groups].flatMap(([g, list]) => [h('h2', {}, g),
-    ...list.map(t => h('a', {href: '#' + t.id, 'aria-current': location.hash === '#' + t.id ? 'page' : null}, t.name))]));
+    ...list.map(t => h('a', {href: '#' + t.id, 'aria-current': place() === t.id ? 'page' : null}, t.name))]));
   if (!found.length) $('#nav').append(h('p', {}, 'Ninguna herramienta coincide.'));
 }
 function home() {
@@ -162,7 +215,7 @@ function home() {
 function fileList(redraw) {
   const move = (i, d) => { const [f] = tray.splice(i, 1); tray.splice(i + d, 0, f); redraw(); };
   return h('ul', {class: 'files'}, tray.map((f, i) => h('li', {},
-    ext(f.name) === '.pdf' && h('img', {src: `/api/files/${f.id}/page/0?w=80`, alt: '', onerror: e => e.target.remove()}),
+    visible(f) && thumbnail(f),
     h('b', {title: f.name}, f.name), h('small', {}, size(f.size)),
     i > 0 && button('↑', () => move(i, -1), 'icon', {'aria-label': `Subir ${f.name}`}),
     i < tray.length - 1 && button('↓', () => move(i, 1), 'icon', {'aria-label': `Bajar ${f.name}`}),
@@ -170,22 +223,34 @@ function fileList(redraw) {
 }
 function toolPage(tool) {
   const options = optionFields(tool), slot = h('div', {'aria-live': 'polite'}), left = h('div'), visual = h('div');
-  let extra = () => ({}), version = 0;
-  const go = button({edit: 'Guardar cambios', forms: 'Guardar formulario', organize: 'Guardar orden', bookmarks: 'Guardar marcadores'}[tool.id] || tool.name, async () => {
-    try { await execute([{tool: tool.id, options: {...await options.read(), ...extra()}}], tray, slot, go); } catch (e) { toast(e.message); }
+  let extra = () => ({}), version = 0, shown = null, clean = null, kept = [...tray];
+  // The visual part belongs to these files: while they stay, the work done on it stays too.
+  const key = () => tool.view === 'organize' ? tray.map(f => f.id).join() : tray[0]?.id;
+  guard = () => shown !== null && extra.state() !== clean;
+  const go = button({edit: 'Guardar cambios', forms: 'Guardar formulario', organize: 'Guardar orden', bookmarks: 'Guardar marcadores', ask: 'Preguntar'}[tool.id] || tool.name, async () => {
+    try {
+      const steps = [{tool: tool.id, options: {...await options.read(), ...extra()}}], now = extra.state?.();
+      if (await execute(steps, tray, slot, go)) clean = now;
+    } catch (e) { toast(e.message); }
   }, 'btn go');
+  const several = {crop: 'El recorte se aplicará a todos los archivos.', redact: 'Las zonas marcadas valen para el primer archivo. Las palabras se buscan en todos.'};
   const redraw = async () => {
-    const mine = ++version;
-    slot.replaceChildren(); extra = () => ({}); visual.replaceChildren();
+    if (shown !== null && shown !== key() && !leave('Al cambiar estos archivos se pierde lo que has hecho en la página. ¿Continuar?')) tray = kept;
+    kept = [...tray];
+    const mine = ++version, same = shown !== null && shown === key();
+    slot.replaceChildren();
+    if (!same) { extra = () => ({}); shown = null; visual.replaceChildren(); }
     left.replaceChildren(dropZone(tool.accept, redraw, tray.length > 0, tool.accept.length > 1 ? `Suelta aquí: ${tool.accept.join(' ')}` : undefined),
-      tool.view === 'camera' ? h('p', {}, button('Usar la cámara', () => camera(redraw))) : '', tray.length ? fileList(redraw) : '', visual, slot);
+      tool.view === 'camera' ? h('p', {}, button('Usar la cámara', () => camera(redraw))) : '', tray.length ? fileList(redraw) : '',
+      tray.length > 1 && tool.view && !['camera', 'organize'].includes(tool.view) ? h('p', {class: 'lead'}, several[tool.view] || 'Se usará el primer archivo de la lista.') : '', visual, slot);
     go.disabled = tray.length < tool.min;
-    if (!tray.length || !tool.view || tool.view === 'camera') return;
+    if (same || !tray.length || !tool.view || tool.view === 'camera') return;
     try {
       const infos = await Promise.all(tray.map(f => api(`/api/files/${f.id}/info`)));
       if (mine !== version) return;
       if (infos.some(i => i.locked)) throw Error('Hay un PDF con contraseña. Quítala antes con «Desbloquear».');
       extra = tool.view === 'organize' ? organizer(visual, infos) : tool.view === 'bookmarks' ? outline(visual, tray[0], infos[0]) : editor(visual, tool.view, tray[0], infos[0].pages);
+      clean = extra.state(); shown = key();
     } catch (e) { if (mine === version) { visual.replaceChildren(h('p', {class: 'error'}, e.message)); go.disabled = true; } }
   };
   main.replaceChildren(h('h1', {}, tool.name), h('p', {class: 'lead'}, tool.text), h('div', {class: 'work'}, left, h('div', {class: 'side'}, options.box, go)));
@@ -194,12 +259,13 @@ function toolPage(tool) {
 
 // ---------- page organiser ----------
 function organizer(root, infos) {
+  const sources = [...tray];
   let plan = infos.flatMap((d, f) => d.pages.map((_, p) => ({f, p, rot: 0}))), from = null;
   const grid = h('div', {class: 'pages'});
   const shift = (i, d) => { const [s] = plan.splice(i, 1); plan.splice(i + d, 0, s); draw(); };
   const draw = () => grid.replaceChildren(...plan.map((s, i) => {
     const el = h('div', {class: 'sheet', draggable: 'true'},
-      h('div', {class: 'thumb'}, s.blank ? 'En blanco' : h('img', {src: `/api/files/${tray[s.f].id}/page/${s.p}?w=240`, loading: 'lazy', alt: `Página ${s.p + 1}`, draggable: 'false', style: `transform:rotate(${s.rot}deg)`})),
+      h('div', {class: 'thumb'}, s.blank ? 'En blanco' : h('img', {src: `/api/files/${sources[s.f].id}/page/${s.p}?w=240`, loading: 'lazy', alt: `Página ${s.p + 1}`, draggable: 'false', style: `transform:rotate(${s.rot}deg)`})),
       h('div', {}, s.blank ? 'Nueva' : `${infos.length > 1 ? 'Doc. ' + (s.f + 1) + ', ' : ''}pág. ${s.p + 1}`),
       h('div', {}, i > 0 && button('←', () => shift(i, -1), 'icon', {'aria-label': 'Mover antes'}),
         !s.blank && button('⟳', () => { s.rot = (s.rot + 90) % 360; draw(); }, 'icon', {'aria-label': 'Girar'}),
@@ -215,7 +281,7 @@ function organizer(root, infos) {
   }));
   root.append(h('div', {class: 'row'}, button('Añadir página en blanco', () => { plan.push({blank: true}); draw(); }), button('Invertir orden', () => { plan.reverse(); draw(); })), grid);
   draw();
-  return () => ({plan});
+  return Object.assign(() => ({plan}), {state: () => JSON.stringify(plan)});
 }
 
 // ---------- bookmarks ----------
@@ -241,7 +307,7 @@ function outline(root, file, info) {
   root.append(h('div', {class: 'row'}, button('Añadir marcador', () => { const last = rows.at(-1); rows.push({level: last?.level || 1, title: '', page: last?.page || 1}); draw(true); }),
     h('span', {class: 'soft'}, `El documento tiene ${total} página(s).`)), h('div', {class: 'twin'}, list, preview));
   draw(); look(rows[0]?.page || 1);
-  return () => ({rows});
+  return Object.assign(() => ({rows}), {state: () => JSON.stringify(rows)});
 }
 
 // ---------- visual editor ----------
@@ -260,6 +326,47 @@ function editor(root, view, file, pages) {
   const bar = h('div', {class: 'row tools'}), scroll = h('div', {class: 'scroll'}), stage = h('div', {class: 'stage'});
   const label = h('span'), props = h('div', {class: 'row tools'});
   scroll.append(stage);
+  // Undo history. Picture data is shared between copies, so each step takes little memory.
+  const copy = list => list.map(i => i.points ? {...i, points: i.points.map(p => [...p])} : {...i});
+  const state = () => JSON.stringify([items, values], (k, v) => k === 'data' ? v.length + v.slice(-24) : v);
+  const shot = () => ({page, items: copy(items), values: {...values}, key: state()});
+  let past = [], future = [], now = shot(), dragging = false;
+  const undoButton = button('Deshacer', () => undo(), 'btn', {title: 'Ctrl+Z'}), redoButton = button('Rehacer', () => redo(), 'btn', {title: 'Ctrl+Y'});
+  function commit() {
+    if (dragging) return; // The page text may arrive in the middle of a stroke.
+    if (state() !== now.key) { past.push(now); if (past.length > 200) past.shift(); now = shot(); future = []; }
+    undoButton.disabled = !past.length; redoButton.disabled = !future.length;
+  }
+  function restore(at) {
+    items = copy(now.items); selected = null;
+    for (const k of Object.keys(values)) delete values[k];
+    Object.assign(values, now.values);
+    at === page ? draw() : open(at);
+  }
+  function undo() { commit(); if (dragging || !past.length) return; const at = now.page; future.push(now); now = past.pop(); restore(at); }
+  function redo() { commit(); if (dragging || !future.length) return; past.push(now); now = future.pop(); restore(now.page); }
+  const erase = it => { items.splice(items.indexOf(it), 1); selected = null; draw(); };
+  const ARROWS = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]};
+  function onKey(e) {
+    if (!root.isConnected) { removeEventListener('keydown', onKey); return removeEventListener('keyup', onKey); }
+    if ($('dialog[open]') || e.target.closest?.('input:not([type=color],[type=checkbox]),textarea,select')) return;
+    if (e.type === 'keyup') { if (ARROWS[e.key] && selected) draw(); return; }
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey) {
+      if (key === 'z' || key === 'y') { e.preventDefault(); key === 'y' || e.shiftKey ? redo() : undo(); }
+      return;
+    }
+    if (!selected) return;
+    if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); erase(selected); }
+    else if (e.key === 'Escape') { selected = null; draw(); }
+    else if (ARROWS[e.key] && selected.type !== 'replace') {
+      e.preventDefault();
+      const [dx, dy] = ARROWS[e.key].map(d => d * (e.shiftKey ? 10 : 1));
+      selected.x += dx; selected.y += dy; if (selected.points) selected.points = selected.points.map(p => [p[0] + dx, p[1] + dy]);
+      draw(false);
+    }
+  }
+  addEventListener('keydown', onKey); addEventListener('keyup', onKey);
   const bars = () => {
     bar.replaceChildren(...MODES[view].map(([id, text]) => button(text, () => choose(id), 'btn', {'aria-pressed': String(mode === id)})),
       ...(view === 'edit' || view === 'sign' ? [color, h('label', {class: 'row'}, 'Letra', font)] : []), ...(view === 'edit' ? [h('label', {class: 'row'}, 'Trazo', stroke)] : []));
@@ -314,8 +421,9 @@ function editor(root, view, file, pages) {
     return el;
   }
   function drag(e, moved, ended) {
+    dragging = true;
     const move = ev => { moved(point(ev)); draw(false); };
-    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); ended?.(); draw(); };
+    const up = () => { dragging = false; removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); ended?.(); draw(); };
     addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
   }
   stage.onpointerdown = e => {
@@ -360,15 +468,15 @@ function editor(root, view, file, pages) {
     const src = `/api/files/${file.id}/page/${page}?w=${Math.round(width() * Math.min(2, devicePixelRatio))}`;
     let img = $(':scope>img', stage);
     if (!img || img.getAttribute('src') !== src) img = h('img', {src, alt: `Página ${page + 1}`});
-    const lines = mode !== 'change' ? [] : content.lines.map(l => h('div', {class: 'line', title: 'Cambiar este texto', style: `left:${l.box[0] * k}px;top:${l.box[1] * k}px;width:${(l.box[2] - l.box[0]) * k}px;height:${(l.box[3] - l.box[1]) * k}px`,
+    const lines = mode !== 'change' ? [] : content.lines.map((l, n) => h('div', {class: 'line', title: 'Cambiar este texto', style: `left:${l.box[0] * k}px;top:${l.box[1] * k}px;width:${(l.box[2] - l.box[0]) * k}px;height:${(l.box[3] - l.box[1]) * k}px`,
       onpointerdown: e => {
         e.stopPropagation(); e.preventDefault();
-        let it = items.find(i => i.line === l);
-        if (!it) { it = {type: 'replace', page, line: l, x: l.box[0], y: l.box[1], w: l.box[2] - l.box[0], h: l.box[3] - l.box[1], text: l.text, size: l.size, bold: l.bold, font: l.font, color: l.color}; items.push(it); }
+        let it = items.find(i => i.page === page && i.line === n);
+        if (!it) { it = {type: 'replace', page, line: n, x: l.box[0], y: l.box[1], w: l.box[2] - l.box[0], h: l.box[3] - l.box[1], text: l.text, size: l.size, bold: l.bold, font: l.font, color: l.color}; items.push(it); }
         selected = it; draw(); $('textarea', props)?.focus();
       }}));
     stage.replaceChildren(img, ...lines, ...(view === 'forms' ? content.fields.map(formField).filter(Boolean) : []), ...items.filter(i => i.page === page).map(paint));
-    if (withProps) drawProps();
+    if (withProps) { drawProps(); commit(); }
   }
   function drawProps() {
     const it = selected, kids = [];
@@ -380,7 +488,7 @@ function editor(root, view, file, pages) {
       if (it.type.startsWith('field_')) kids.push(h('input', {'aria-label': 'Nombre del campo', value: it.name, oninput: e => { it.name = e.target.value; draw(false); }}));
       if (it.type === 'field_list') kids.push(h('input', {placeholder: 'Opciones separadas por comas', value: it.choices || '', oninput: e => it.choices = e.target.value}));
       if (!['image', 'crop'].includes(it.type) && !it.type.startsWith('field_')) kids.push(h('input', {type: 'color', value: it.color, 'aria-label': 'Color del elemento', oninput: e => { it.color = e.target.value; draw(false); }}));
-      kids.push(button('Eliminar', () => { items.splice(items.indexOf(it), 1); selected = null; draw(); }));
+      kids.push(button('Eliminar', () => erase(it), 'btn', {title: 'Supr'}));
     }
     props.replaceChildren(...kids);
   }
@@ -396,18 +504,17 @@ function editor(root, view, file, pages) {
   const content_cache = {};
   const pager = h('div', {class: 'row tools'}, button('Anterior', () => open(page - 1)), label, button('Siguiente', () => open(page + 1)),
     button('−', () => { zoom = Math.max(.5, zoom / 1.25); draw(); }, 'btn', {'aria-label': 'Alejar'}), button('+', () => { zoom = Math.min(3, zoom * 1.25); draw(); }, 'btn', {'aria-label': 'Acercar'}),
-    button('Deshacer último', () => { const last = items.pop(); if (last === selected) selected = null; draw(); }));
-  if (tray.length > 1) root.append(h('p', {class: 'lead'}, view === 'crop' ? 'El recorte se aplicará a todos los archivos.' : view === 'redact' ? 'Las zonas marcadas valen para el primer archivo. Las palabras se buscan en todos.' : 'Se usará el primer archivo de la lista.'));
+    undoButton, redoButton);
   root.append(bar, props, scroll, pager);
   bars(); open(0);
-  return () => {
+  return Object.assign(() => {
     if (view === 'crop') {
       const c = items[0]; if (!c) return {};
       const [w, h2] = pages[c.page];
       return {box: {page: c.page, x: c.x / w, y: c.y / h2, w: c.w / w, h: c.h / h2}};
     }
     return {items: items.map(({line, ...it}) => it), ...(view === 'forms' ? {values} : {})};
-  };
+  }, {state});
 }
 
 // ---------- dialogs ----------
@@ -432,23 +539,37 @@ function trimmed(canvas) {
   out.getContext('2d').drawImage(canvas, a - 4, b - 4, out.width, out.height, 0, 0, out.width, out.height);
   return {data: out.toDataURL('image/png'), ratio: out.height / out.width};
 }
-function signatureDialog() {
+async function signatureDialog() {
+  let saved = [];
+  try { saved = await api('/api/signatures'); } catch (e) { toast(e.message); }
   return new Promise(done => {
     const pad = h('canvas', {class: 'pad', width: 1100, height: 400, 'aria-label': 'Área para dibujar la firma'}), g = pad.getContext('2d');
     const name = h('input', {placeholder: 'O escribe tu nombre', 'aria-label': 'Nombre para la firma'}), ink = h('input', {type: 'color', value: '#1b2f6b', 'aria-label': 'Color de tinta'});
+    const save = h('input', {type: 'checkbox', id: 'keep-signature'}), mine = h('div', {class: 'signs'});
     let down = false, result = null;
+    const use = async found => {
+      if (save.checked) { try { await api('/api/signatures', {json: found}); toast('Firma guardada en este equipo.'); } catch (e) { return toast(e.message); } }
+      result = found; box.close();
+    };
+    const drawSaved = () => mine.replaceChildren(...savedSignatures(saved, s => { result = s; box.close(); }, list => { saved = list; drawSaved(); }));
+    drawSaved();
     const at = e => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * pad.width / r.width, (e.clientY - r.top) * pad.height / r.height]; };
     pad.onpointerdown = e => { down = true; pad.setPointerCapture(e.pointerId); g.strokeStyle = ink.value; g.lineWidth = 6; g.lineCap = g.lineJoin = 'round'; g.beginPath(); g.moveTo(...at(e)); };
     pad.onpointermove = e => { if (down) { g.lineTo(...at(e)); g.stroke(); } };
     pad.onpointerup = pad.onpointercancel = () => down = false;
     const clear = () => g.clearRect(0, 0, pad.width, pad.height);
     name.oninput = () => { clear(); g.fillStyle = ink.value; g.font = '150px "Segoe Script","Brush Script MT",cursive'; g.textBaseline = 'middle'; g.fillText(name.value, 40, 200, 1020); };
-    const box = h('dialog', {}, h('h2', {}, 'Tu firma'), pad, h('div', {class: 'row', style: 'margin:12px 0'}, ink, name, button('Limpiar', () => { clear(); name.value = ''; }),
-      button('Subir imagen', async () => { const [f] = await pick(['.png', '.jpg', '.jpeg', '.webp'], false); if (f) { try { result = await imageData(f); box.close(); } catch (e) { toast(e.message); } } })),
-      h('div', {class: 'row'}, button('Usar esta firma', () => { result = trimmed(pad); if (result) box.close(); else toast('Dibuja o escribe tu firma primero.'); }, 'btn go'), button('Cancelar', () => box.close())));
+    const box = h('dialog', {}, h('h2', {}, 'Tu firma'), mine, pad, h('div', {class: 'row', style: 'margin:12px 0'}, ink, name, button('Limpiar', () => { clear(); name.value = ''; }),
+      button('Subir imagen', async () => { const [f] = await pick(['.png', '.jpg', '.jpeg', '.webp'], false); if (f) { try { await use(await imageData(f)); } catch (e) { toast(e.message); } } })),
+      h('div', {class: 'field check', style: 'margin-bottom:12px'}, save, h('label', {for: 'keep-signature'}, 'Guardarla cifrada en este equipo para la próxima vez')),
+      h('div', {class: 'row'}, button('Usar esta firma', () => { const found = trimmed(pad); found ? use(found) : toast('Dibuja o escribe tu firma primero.'); }, 'btn go'), button('Cancelar', () => box.close())));
     box.onclose = () => { box.remove(); done(result); };
     document.body.append(box); box.showModal();
   });
+}
+function savedSignatures(list, use, changed) {
+  return list.map((s, i) => h('div', {class: 'saved'}, use ? h('button', {type: 'button', 'aria-label': `Usar la firma guardada ${i + 1}`, onclick: () => use(s)}, h('img', {src: s.data, alt: ''})) : h('img', {src: s.data, alt: `Firma guardada ${i + 1}`}),
+    button('✕', async () => { if (!confirm('¿Borrar esta firma guardada?')) return; try { changed(await api('/api/signatures/' + s.id, {method: 'DELETE'})); } catch (e) { toast(e.message); } }, 'icon', {'aria-label': `Borrar la firma guardada ${i + 1}`})));
 }
 async function camera(after) {
   let stream;
@@ -469,7 +590,7 @@ async function camera(after) {
 async function flowsPage() {
   let saved = [], steps = [], reads = [];
   try { saved = await api('/api/flows'); } catch (e) { toast(e.message); }
-  const usable = tools.filter(t => (!t.view || t.view === 'camera') && t.min === 1 || t.id === 'merge');
+  const usable = tools.filter(t => (!t.view || t.view === 'camera') && t.min === 1 && t.id !== 'fill_batch' || t.id === 'merge');
   const list = h('ol', {class: 'steps'}), slot = h('div'), files = h('div'), store = h('div'), name = h('input', {placeholder: 'Nombre del flujo', 'aria-label': 'Nombre del flujo'});
   const add = h('select', {'aria-label': 'Añadir paso', onchange: async e => { await sync(); steps.push({tool: e.target.value, options: {}}); e.target.value = ''; drawSteps(); }});
   const sync = async (withFiles = false) => { for (const [i, r] of reads.entries()) steps[i].options = await r.read(withFiles); };
@@ -520,23 +641,59 @@ async function foldersPage() {
   }, 2000);
 }
 
+// ---------- settings ----------
+async function settingsPage() {
+  let state, saved;
+  try { [state, saved] = await Promise.all([api('/api/system'), api('/api/signatures')]); } catch (e) { return main.replaceChildren(h('p', {class: 'error'}, e.message)); }
+  const signs = h('div', {class: 'signs'});
+  const toggle = (key, label, text) => {
+    const id = 'set-' + key, box = h('input', {type: 'checkbox', id, checked: state[key], onchange: async () => {
+      box.disabled = true;
+      try { state = await api('/api/system', {json: {[key]: box.checked}}); toast('Cambio guardado.'); } catch (e) { toast(e.message); }
+      box.checked = state[key]; box.disabled = false;
+    }});
+    return h('div', {class: 'field check setting'}, box, h('div', {}, h('label', {for: id}, label), h('p', {class: 'lead'}, text)));
+  };
+  const draw = () => signs.replaceChildren(...(saved.length ? savedSignatures(saved, null, list => { saved = list; draw(); }) : [h('p', {class: 'lead'}, 'No hay ninguna. Puedes guardarla al dibujarla en «Firmar».')]));
+  main.replaceChildren(h('h1', {}, 'Ajustes'), h('p', {class: 'lead'}, 'Solo afectan a tu usuario de Windows en este equipo.'),
+    toggle('autostart', 'Arrancar Pliego con Windows', 'Empieza en segundo plano, sin abrir ventana, para atender las carpetas vigiladas.'),
+    toggle('menu', 'Añadir Pliego al botón derecho', 'En el Explorador, sobre uno o varios archivos: unir, comprimir, editar, firmar o convertir. En Windows 11 está en «Mostrar más opciones».'),
+    h('h2', {class: 'part'}, 'Firmas guardadas'), h('p', {class: 'lead'}, 'Están cifradas y solo tu usuario de Windows puede abrirlas.'), signs);
+  draw();
+}
+
 // ---------- start ----------
-function route() {
-  const id = location.hash.slice(1), tool = tools.find(t => t.id === id);
+async function route() {
+  const id = place(), box = location.hash.split('/')[1], tool = tools.find(t => t.id === id);
+  guard = null; here = location.hash; $('#toast').classList.remove('on');
+  if (box) {
+    // Files sent from the Explorer menu.
+    try { tray = await api('/api/inbox/' + encodeURIComponent(box)); pending = true; } catch (e) { toast(e.message); }
+    if (here !== location.hash) return;
+  }
   if (tool && (!pending || !accepts(tool, tray))) tray = [];
   if (!tool && !pending) tray = [];
   pending = null;
   document.title = tool ? `${tool.name} | Pliego` : 'Pliego';
   renderNav($('#search').value);
-  tool ? toolPage(tool) : id === 'flujos' ? flowsPage() : id === 'carpetas' ? foldersPage() : home();
+  const page = {flujos: flowsPage, carpetas: foldersPage, ajustes: settingsPage}[id];
+  tool ? toolPage(tool) : page ? page() : home();
   scrollTo(0, 0);
 }
 $('#search').oninput = e => renderNav(e.target.value);
-$('#forget').onclick = async () => { try { await api('/api/files', {method: 'DELETE'}); tray = []; route(); toast('Archivos temporales borrados.'); } catch (e) { toast(e.message); } };
-$('#quit').onclick = async () => {
-  if (!confirm('¿Cerrar Pliego? Se borran los archivos temporales y se detienen las carpetas vigiladas.')) return;
-  try { await api('/api/quit', {method: 'POST'}); document.body.replaceChildren(h('p', {class: 'bye'}, 'Pliego está cerrado. Ya puedes cerrar esta ventana.')); } catch (e) { toast(e.message); }
+$('#forget').onclick = async () => {
+  if (!leave()) return;
+  try { await api('/api/files', {method: 'DELETE'}); tray = []; route(); toast('Archivos temporales borrados.'); } catch (e) { toast(e.message); }
 };
-addEventListener('hashchange', route);
+$('#quit').onclick = async () => {
+  if (!confirm((guard?.() ? 'Tienes cambios sin guardar. ' : '') + '¿Cerrar Pliego? Se borran los archivos temporales y se detienen las carpetas vigiladas.')) return;
+  try { await api('/api/quit', {method: 'POST'}); guard = null; document.body.replaceChildren(h('p', {class: 'bye'}, 'Pliego está cerrado. Ya puedes cerrar esta ventana.')); } catch (e) { toast(e.message); }
+};
+addEventListener('hashchange', () => {
+  if (location.hash === here) return;
+  if (leave()) return route();
+  history.replaceState(null, '', here || '#'); pending = null;
+});
+addEventListener('beforeunload', e => { if (guard?.()) e.preventDefault(); });
 addEventListener('dragover', e => e.preventDefault()); addEventListener('drop', e => e.preventDefault());
 try { tools = (await api('/api/tools')).tools; route(); } catch (e) { main.replaceChildren(h('p', {class: 'error'}, e.message)); }

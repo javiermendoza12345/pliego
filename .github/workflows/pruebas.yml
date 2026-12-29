@@ -1,0 +1,36 @@
+name: Pruebas
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      # The same installer that people run, on a clean Windows.
+      - name: Instalar
+        shell: powershell
+        run: .\instalar.ps1
+      - name: Accesos directos
+        shell: powershell
+        run: if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Pliego.lnk'))) { throw 'Falta el acceso directo' }
+      - name: Motor
+        run: .venv\Scripts\python.exe -W ignore tests\test_engine.py
+      - name: Servidor
+        run: .venv\Scripts\python.exe -W ignore tests\test_app.py
+      - name: Interfaz
+        run: .venv\Scripts\python.exe -W ignore tests\test_ui.py
