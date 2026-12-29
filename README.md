@@ -45,4 +45,8 @@ Abre **Pliego** desde el escritorio. Se abre en su propia ventana y sigue funcio
 - **Renombrar:** reconoce fechas, folios, RFC y totales habituales. Los originales no cambian; revisa la lista de nombres.
 - **PDF/A:** se generan los metadatos y el perfil de color de PDF/A-2b; «Comprobar PDF/A» lo valida con veraPDF, que necesita Java.
 - **Temporales:** se borran a las 3 horas, al cerrar o con el botón del menú.
-- **Licencias:** PyMuPDF es AGPL. No afecta al uso personal; tenlo en cuenta si distribuyes la app o la ofreces como servicio.
+
+## Licencia
+Copyright (C) 2026 Javier Mendoza.
+
+Pliego es software libre bajo la [GNU Affero General Public License v3.0](LICENSE) (solo esa versión) y se ofrece sin garantía. Puedes usarlo, modificarlo y compartirlo; si distribuyes una versión modificada o la ofreces a otros por red, tienes que facilitar su código con la misma licencia. Las librerías y los modelos que descarga conservan sus propias licencias; PyMuPDF también es AGPL-3.0.
