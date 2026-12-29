@@ -18,7 +18,6 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import pymupdf
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -28,6 +27,7 @@ import engine
 import watch
 import windows
 import workers
+from engine import viewing
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8765
 ROOT = Path(__file__).parent
@@ -133,51 +133,29 @@ def new_file(name):
     return folder / ("source" + Path(name).suffix.lower())
 
 
-@app.get("/api/files/{key}/info")
-def info(key: str):
-    path = lookup(key)["path"]
+def viewed(action, *args):
     with render_lock:
         try:
-            with pymupdf.open(path) as doc:
-                if doc.needs_pass:
-                    return {"locked": True, "pages": [], "toc": []}
-                return {"locked": False, "pages": [[p.rect.width, p.rect.height] for p in doc], "toc": doc.get_toc()}
-        except Exception:
-            raise HTTPException(422, "No se pudo leer el PDF. Prueba con «Reparar».") from None
+            return action(*args)
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
+        except engine.UserError as e:
+            raise HTTPException(422, str(e)) from None
+
+
+@app.get("/api/files/{key}/info")
+def info(key: str):
+    return viewed(viewing.info, lookup(key)["path"])
 
 
 @app.get("/api/files/{key}/page/{number}")
 def page_image(key: str, number: int, w: int = 220):
-    path = lookup(key)["path"]
-    with render_lock, pymupdf.open(path) as doc:
-        if doc.needs_pass or not 0 <= number < doc.page_count:
-            raise HTTPException(404, "Página no disponible.")
-        k = max(40, min(w, 2400)) / doc[number].rect.width
-        png = doc[number].get_pixmap(matrix=pymupdf.Matrix(k, k)).tobytes("png")
-    return Response(png, media_type="image/png")
+    return Response(viewed(viewing.page_png, lookup(key)["path"], number, w), media_type="image/png")
 
 
 @app.get("/api/files/{key}/content/{number}")
 def page_content(key: str, number: int):
-    """Text lines and form fields of a page, in displayed coordinates."""
-    path = lookup(key)["path"]
-    with render_lock, pymupdf.open(path) as doc:
-        if doc.needs_pass or not 0 <= number < doc.page_count:
-            raise HTTPException(404, "Página no disponible.")
-        page, lines, fields = doc[number], [], []
-        for block in page.get_text("dict")["blocks"]:
-            for line in block.get("lines", []):
-                text = "".join(s["text"] for s in line["spans"])
-                if text.strip():
-                    s, r = line["spans"][0], pymupdf.Rect(line["bbox"]) * page.rotation_matrix
-                    lines.append({"box": list(r), "text": text, "size": s["size"], "bold": bool(s["flags"] & 16),
-                                  "font": "mono" if s["flags"] & 8 else "serif" if s["flags"] & 4 else "sans",
-                                  "color": f"#{s['color'] & 0xFFFFFF:06x}"})
-        for f in page.widgets():
-            fields.append({"id": f.xref, "box": list(f.rect * page.rotation_matrix), "name": f.field_name,
-                           "type": f.field_type_string, "choices": f.choice_values,
-                           "value": f.field_value, "multiline": bool((f.field_flags or 0) & 4096)})
-    return {"lines": lines, "fields": fields}
+    return viewed(viewing.content, lookup(key)["path"], number)
 
 
 @app.get("/api/files/{key}/download")

@@ -34,3 +34,7 @@ jobs:
         run: .venv\Scripts\python.exe -W ignore tests\test_app.py
       - name: Interfaz
         run: .venv\Scripts\python.exe -W ignore tests\test_ui.py
+      - name: Versión web al día
+        run: .venv\Scripts\python.exe web\build.py --check
+      - name: Versión web
+        run: .venv\Scripts\python.exe -W ignore tests\test_web.py

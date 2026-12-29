@@ -159,9 +159,31 @@ def pdf_to_text(files, o, out):
     return result
 
 
-def pdf_to_pdfa(files, o, out):
+def srgb_profile():
     from PIL import ImageCms
-    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def finish_pdfa(data, dest):
+    """Add the colour profile and the metadata that declare the standard."""
+    with pikepdf.open(io.BytesIO(data)) as pdf:
+        for key in ("/OpenAction", "/AA", "/AcroForm"):
+            if key in pdf.Root:
+                del pdf.Root[key]
+        profile = pdf.make_stream(srgb_profile(), N=3, Alternate=pikepdf.Name.DeviceRGB)
+        pdf.Root.OutputIntents = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.OutputIntent, S=pikepdf.Name.GTS_PDFA1,
+            OutputConditionIdentifier="sRGB", Info="sRGB", DestOutputProfile=profile))])
+        for page in pdf.pages:
+            for a in page.get("/Annots", []):
+                a.F = 4  # Printable and not hidden, as the standard requires.
+        with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
+            meta.load_from_docinfo(pdf.docinfo)
+            meta["pdfaid:part"], meta["pdfaid:conformance"] = "2", "B"
+        pdf.save(dest)
+
+
+def pdf_to_pdfa(files, o, out):
     result = []
     for path, name in files:
         doc = open_pdf(path)
@@ -183,21 +205,7 @@ def pdf_to_pdfa(files, o, out):
             page.insert_image(page.rect, stream=jpg)
             invisible_text(page, words)
         dest = target(out, name, "_pdfa")
-        with pikepdf.open(io.BytesIO(doc.tobytes(garbage=3, deflate=True))) as pdf:
-            for key in ("/OpenAction", "/AA", "/AcroForm"):
-                if key in pdf.Root:
-                    del pdf.Root[key]
-            profile = pdf.make_stream(icc, N=3, Alternate=pikepdf.Name.DeviceRGB)
-            pdf.Root.OutputIntents = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
-                Type=pikepdf.Name.OutputIntent, S=pikepdf.Name.GTS_PDFA1,
-                OutputConditionIdentifier="sRGB", Info="sRGB", DestOutputProfile=profile))])
-            for page in pdf.pages:
-                for a in page.get("/Annots", []):
-                    a.F = 4  # Printable and not hidden, as the standard requires.
-            with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
-                meta.load_from_docinfo(pdf.docinfo)
-                meta["pdfaid:part"], meta["pdfaid:conformance"] = "2", "B"
-            pdf.save(dest)
+        finish_pdfa(doc.tobytes(garbage=3, deflate=True), dest)
         if o.get("check"):
             note(out, verdict(dest)[1] + "\n")
         result.append(dest)

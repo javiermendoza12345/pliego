@@ -685,7 +685,7 @@ $('#forget').onclick = async () => {
   if (!leave()) return;
   try { await api('/api/files', {method: 'DELETE'}); tray = []; route(); toast('Archivos temporales borrados.'); } catch (e) { toast(e.message); }
 };
-$('#quit').onclick = async () => {
+if ($('#quit')) $('#quit').onclick = async () => {
   if (!confirm((guard?.() ? 'Tienes cambios sin guardar. ' : '') + '¿Cerrar Pliego? Se borran los archivos temporales y se detienen las carpetas vigiladas.')) return;
   try { await api('/api/quit', {method: 'POST'}); guard = null; document.body.replaceChildren(h('p', {class: 'bye'}, 'Pliego está cerrado. Ya puedes cerrar esta ventana.')); } catch (e) { toast(e.message); }
 };

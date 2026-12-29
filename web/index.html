@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- The page can only talk to itself and to the two sites its libraries come from. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: https://cdn.jsdelivr.net 'wasm-unsafe-eval' 'unsafe-eval'; worker-src blob:; connect-src 'self' data: blob: https://cdn.jsdelivr.net https://files.pythonhosted.org; img-src 'self' data: blob:; media-src blob:; style-src 'self' 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Pliego</title>
+<meta name="description" content="Une, firma, convierte, censura y rellena PDF en tu navegador. Tus documentos no se suben a ninguna web.">
+<meta property="og:title" content="Pliego: herramientas PDF en tu navegador">
+<meta property="og:description" content="Tus documentos no se suben a ninguna web.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://javiermendoza12345.github.io/pliego/">
+<meta property="og:image" content="https://javiermendoza12345.github.io/pliego/windows/img/compartir.jpg">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="index">
+  <a class="brand" href="#"><img src="icon.svg" alt="" width="30" height="30">Pliego</a>
+  <input id="search" type="search" placeholder="Buscar herramienta" aria-label="Buscar herramienta">
+  <nav id="nav" aria-label="Herramientas"></nav>
+  <div class="foot"><a href="#flujos">Flujos automáticos</a><button id="forget" class="link">Borrar archivos temporales</button><a href="windows/">Pliego para Windows</a><a href="https://github.com/javiermendoza12345/pliego">Código (AGPL-3.0)</a></div>
+</aside>
+<main id="main" tabindex="-1"><noscript>Pliego necesita JavaScript para funcionar.</noscript></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<input id="picker" type="file" hidden>
+<script src="backend.js"></script>
+<script src="app.js" type="module"></script>
+</body>
+</html>

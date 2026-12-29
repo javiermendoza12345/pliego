@@ -30,6 +30,7 @@ class Page:
 
     def __init__(self, session, socket):
         self.http, self.ws, self.n, self.errors, self.dialogs, self.accept = session, socket, 0, [], [], True
+        self.logs = []
 
     async def cmd(self, method, **params):
         self.n += 1
@@ -40,6 +41,8 @@ class Page:
             if d.get("method") == "Runtime.exceptionThrown" or (
                     d.get("method") == "Runtime.consoleAPICalled" and d["params"]["type"] == "error"):
                 self.errors.append(str(d["params"])[:400])
+            if d.get("method") == "Runtime.consoleAPICalled" and d["params"]["type"] == "warning":
+                self.logs.append(str(d["params"]["args"][0].get("value")))
             if d.get("method") == "Page.javascriptDialogOpening":
                 self.dialogs.append(d["params"]["message"] or d["params"]["type"])
                 self.n += 1
@@ -56,7 +59,12 @@ class Page:
     async def wait(self, code, seconds=40):
         end = time.time() + seconds
         while time.time() < end:
-            value = await self.js(f"(()=>{{const v=({code});return v instanceof Element?true:v}})()")
+            try:
+                value = await self.js(f"(()=>{{const v=({code});return v instanceof Element?true:v}})()")
+            except AssertionError as e:
+                if "navigated" not in str(e):  # The page was just being reloaded.
+                    raise
+                value = None
             if value:
                 return value
             await asyncio.sleep(.1)
@@ -144,14 +152,18 @@ async def preview(p, tmp):
     await p.wait("document.querySelectorAll('.strip img').length===3")
     await p.shot("resultado")
     await p.js("document.querySelectorAll('.strip button')[1].click()")
-    await p.wait("document.querySelector('dialog .sheetview')?.complete")
-    seen = lambda: p.js("document.querySelector('dialog .tools span').textContent+'|'+document.querySelector('dialog .sheetview').getAttribute('src').split('?')[0]")
+    await p.wait("document.querySelector('dialog .sheetview')?.naturalWidth")
+
+    async def seen():
+        await p.wait("document.querySelector('dialog .sheetview')?.naturalWidth")
+        return await p.js("document.querySelector('dialog .tools span').textContent+'|'+document.querySelector('dialog .sheetview').getAttribute('src').split('?')[0]")
     first = await seen()
     assert first.startswith("Página 2 de 3|"), first
     await p.shot("vista")
     await p.click("Ver original")
     await p.wait("document.querySelector('dialog [aria-pressed=true]')")
     await asyncio.sleep(.4)
+    await p.wait("document.querySelector('dialog .sheetview')?.naturalWidth")
     assert (await seen()).startswith("Página 2 de 3|") and await seen() != first
     await p.key("ArrowRight", 39)
     assert (await seen()).startswith("Página 3 de 3|")

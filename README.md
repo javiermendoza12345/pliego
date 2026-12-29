@@ -1,6 +1,9 @@
 # Pliego
 
-Suite PDF local y original. Los documentos se procesan en este equipo; el servidor solo escucha en `127.0.0.1`.
+Suite PDF original que trabaja en tu equipo, sin subir los documentos a ninguna web.
+
+- **En el navegador, sin instalar:** https://javiermendoza12345.github.io/pliego/
+- **Para Windows**, con todas las herramientas: sigue leyendo. El servidor solo escucha en `127.0.0.1`.
 
 ## Qué hace
 40 herramientas: unir, dividir, organizar, renombrar por contenido, editar marcadores, comprimir (también hasta un tamaño exacto), OCR, convertir desde y hacia Office, imágenes, web y PDF/A, editar, formularios, rellenar en lote desde Excel, marcas de agua, traducir, resumir, preguntar al documento, firmar, verificar firmas, cifrar, censurar, quitar datos ocultos y comparar.
@@ -13,6 +16,17 @@ Suite PDF local y original. Los documentos se procesan en este equipo; el servid
 - **Carpetas vigiladas:** a cada archivo nuevo se le aplica un flujo. El resultado va a `Pliego - Listos` y el original no se toca.
 - **Ajustes:** arrancar con Windows, menú del botón derecho en el Explorador y firmas guardadas. Todo empieza desactivado.
 
+## Versión para el navegador
+Es el mismo motor de Python, ejecutado dentro de la página con [Pyodide](https://pyodide.org). Tiene 36 de las 40 herramientas: faltan «Web a PDF», «Traducir», «Preguntar al documento» y «Comprobar PDF/A». Tampoco hay sello de tiempo, carpetas vigiladas ni ajustes, y Office a PDF solo admite `.docx`, `.xlsx` y `.pptx` con diseño simplificado.
+
+Los documentos no se suben. La página descarga sus librerías de `cdn.jsdelivr.net` y `files.pythonhosted.org`, y su política de seguridad le impide conectarse a cualquier otro sitio. La primera vez tarda más; después el navegador reutiliza lo descargado. Al cerrar la pestaña se borra todo menos los flujos guardados, que no incluyen contraseñas ni archivos.
+
+`docs/` se genera; no lo edites a mano (salvo `docs/windows/`, la presentación). Después de cambiar `engine/`, `static/` o `web/`:
+```powershell
+.venv\Scripts\python.exe web\build.py
+.venv\Scripts\python.exe -m http.server 8080 --bind 127.0.0.1 --directory docs
+```
+
 ## Instalación (Windows, Python 3.13)
 Doble clic en `Instalar Pliego.cmd`. Instala los componentes y crea los accesos directos del escritorio y del menú Inicio. Para crear solo los accesos: `powershell -ExecutionPolicy Bypass -File instalar.ps1 -SoloIconos`.
 
@@ -24,8 +38,9 @@ Abre **Pliego** desde el escritorio. Se abre en su propia ventana y sigue funcio
 .venv\Scripts\python.exe tests\test_engine.py
 .venv\Scripts\python.exe tests\test_app.py
 .venv\Scripts\python.exe tests\test_ui.py
+.venv\Scripts\python.exe tests\test_web.py
 ```
-`test_engine.py --online` añade traducción, web, sello de tiempo, veraPDF e IA local. También acepta nombres de pruebas sueltas, como `t_ocr`. `test_ui.py` maneja la interfaz con Chrome o Edge oculto. En GitHub se instala y se prueba todo en un Windows limpio con cada cambio (`.github/workflows/pruebas.yml`).
+`test_engine.py --online` añade traducción, web, sello de tiempo, veraPDF e IA local. También acepta nombres de pruebas sueltas, como `t_ocr`. `test_ui.py` maneja la interfaz con Chrome o Edge oculto, y `test_web.py` hace lo mismo con la versión web (necesita internet). En GitHub se instala y se prueba todo en un Windows limpio con cada cambio (`.github/workflows/pruebas.yml`).
 
 ## Código
 - `engine/`: operaciones por temas; la interfaz se genera a partir de `engine/catalogue.py`.
@@ -33,6 +48,7 @@ Abre **Pliego** desde el escritorio. Se abre en su propia ventana y sigue funcio
 - `watch.py`: carpetas vigiladas. `local_ai.py`: modelo de IA. `verapdf.py`: validación PDF/A.
 - `windows.py`: arranque, menú y cifrado de Windows. `send.py`: recibe los archivos del menú.
 - `app.py`: servidor y API. `static/`: interfaz sin dependencias.
+- `web/`: lo propio de la versión web. `browser.py` adapta el motor, `worker.js` lo ejecuta, `backend.js` sustituye al servidor y `build.py` genera `docs/`.
 - `data/` (no se sube): modelos, flujos, carpetas vigiladas, firmas guardadas (cifradas) y `pliego.log`.
 
 ## Notas
